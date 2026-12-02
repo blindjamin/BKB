@@ -30,7 +30,7 @@
         <form method="post" class="form-card">
             {% csrf_token %}
             <div class="form-group">
-                <label for="motivo">Motivo (solo si rechazas)</label>
+                <label for="motivo">Comentario (obligatorio si rechazas)</label>
                 <textarea id="motivo" name="motivo" rows="3"{% if accion == 'rechazar' %} autofocus{% endif %}>{{ motivo }}</textarea>
             </div>
             <div class="form-actions">

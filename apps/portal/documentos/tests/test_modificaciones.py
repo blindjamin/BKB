@@ -251,6 +251,17 @@ class ResponderTests(ModificacionBase):
         self.assertEqual((self.m.estado, self.m.motivo_rechazo), (EstadoModificacion.RECHAZADA, 'Muy caro'))
         self.assertIn('Muy caro', mail.outbox[0].body)
 
+    def test_aprobar_con_comentario_lo_guarda_y_se_ve_en_la_tarjeta(self):  # M7
+        self.anonimo.post(self.url(), {'respuesta': 'aprobar', 'motivo': 'OK, usar bornes de 16 mm'})
+        self.m.refresh_from_db()
+        self.assertEqual(self.m.motivo_rechazo, 'OK, usar bornes de 16 mm')
+        self.assertIn('OK, usar bornes de 16 mm', mail.outbox[0].body)
+        self.client.force_login(self.personal)
+        r = self.client.get(reverse('documentos:detalle_proyecto', args=[self.proyecto.pk]), {'vista': 'modificaciones'})
+        self.assertContains(r, 'Comentario: OK, usar bornes de 16 mm')
+        r = self.client.get(reverse('documentos:detalle_modificacion', args=[self.m.pk]))
+        self.assertContains(r, 'Comentario: OK, usar bornes de 16 mm')
+
     def test_segunda_respuesta_no_cambia_nada(self):  # M7
         self.anonimo.post(self.url(), {'respuesta': 'aprobar'})
         self.anonimo.post(self.url(), {'respuesta': 'rechazar', 'motivo': 'x'})
