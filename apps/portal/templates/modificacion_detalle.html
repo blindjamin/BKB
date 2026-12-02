@@ -27,7 +27,7 @@
     {% if m.respondida_en %}
     <p class="view-subtitle">
         {{ m.get_estado_display }} por {{ m.respondida_por.nombre|default:m.respondida_por.email }} el {{ m.respondida_en|date:"d-m-Y" }}.
-        {% if m.motivo_rechazo %}Motivo: {{ m.motivo_rechazo|linebreaksbr }}{% endif %}
+        {% if m.motivo_rechazo %}{% if m.estado == 'rechazada' %}Motivo{% else %}Comentario{% endif %}: {{ m.motivo_rechazo|linebreaksbr }}{% endif %}
     </p>
     {% endif %}
 

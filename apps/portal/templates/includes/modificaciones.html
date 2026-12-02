@@ -33,7 +33,7 @@
             </summary>
             {% if m.enviada_en %}<p class="hito-detalle">Enviada el {{ m.enviada_en|date:"d-m-Y" }}</p>{% endif %}
             {% if m.respondida_en %}
-            <p class="hito-detalle">Respondida por {{ m.respondida_por.nombre|default:m.respondida_por.email }} el {{ m.respondida_en|date:"d-m-Y" }}{% if m.motivo_rechazo %}. Motivo: {{ m.motivo_rechazo }}{% endif %}</p>
+            <p class="hito-detalle">Respondida por {{ m.respondida_por.nombre|default:m.respondida_por.email }} el {{ m.respondida_en|date:"d-m-Y" }}{% if m.motivo_rechazo %}. {% if m.estado == 'rechazada' %}Motivo{% else %}Comentario{% endif %}: {{ m.motivo_rechazo }}{% endif %}</p>
             {% endif %}
             <p>{{ m.descripcion|linebreaksbr }}</p>
             {% if m.adjuntos_visibles %}

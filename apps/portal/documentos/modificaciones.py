@@ -115,7 +115,7 @@ def responder_modificacion(request, token):
     hechas = Modificacion.objects.filter(pk=m.pk, estado=EstadoModificacion.PENDIENTE).update(
         estado=EstadoModificacion.RECHAZADA if rechaza else EstadoModificacion.APROBADA,
         respondida_por=usuario, respondida_en=timezone.now(),
-        motivo_rechazo=motivo if rechaza else '', ip=_get_client_ip(request))
+        motivo_rechazo=motivo, ip=_get_client_ip(request))
     if hechas:
         m.refresh_from_db()
         correos._avisar_si_falla(request, correos.avisar_modificacion_respondida(m, _base(request)), 'aviso a ingeniería')  # T19

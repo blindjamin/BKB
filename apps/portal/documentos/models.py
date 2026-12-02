@@ -151,7 +151,7 @@ class Modificacion(models.Model):  # M1, M9: sin límite por proyecto
     respondida_por = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True,
                                        related_name='modificaciones_respondidas')
     respondida_en = models.DateTimeField(null=True, blank=True)
-    motivo_rechazo = models.TextField(blank=True)
+    motivo_rechazo = models.TextField(blank=True)  # motivo al rechazar o comentario opcional al aprobar
     ip = models.GenericIPAddressField(null=True, blank=True)
     correos_enviados = models.PositiveSmallIntegerField(default=0)  # M6
     ultimo_correo_en = models.DateTimeField(null=True, blank=True)
