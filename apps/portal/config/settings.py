@@ -170,6 +170,9 @@ LANDING_URL = os.environ.get('LANDING_URL', '') or 'https://www.empresabkb.cl/'
 # URL pública del portal para los enlaces de los correos que no nacen de una petición (M6: el comando no tiene request).
 PORTAL_URL = os.environ.get('PORTAL_URL', '') or 'http://localhost:8000'
 
+# PC19: clave de la API del ERP (/api/erp/); vacía = esa API responde 404
+PORTAL_ERP_TOKEN = os.environ.get('PORTAL_ERP_TOKEN', '')
+
 # Destino de las solicitudes del formulario "Cotizar obra" del landing.
 COTIZACION_CORREO = os.environ.get('COTIZACION_CORREO', '') or 'ingenieria@empresabkb.cl'
 

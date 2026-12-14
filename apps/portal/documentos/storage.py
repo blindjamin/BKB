@@ -3,6 +3,7 @@
 El contenido de los archivos nunca pasa por Django: viaja navegador <-> Space.
 Excepciones: `leer` trae el objeto para adjuntarlo a un correo, solo al enviar una modificación (M2), y
 `abrir` lo lee para armar el ZIP del proyecto completo (solo jefes).
+El contenido pasa por Django solo en `guardar`: la API del ERP sube los adjuntos desde el servidor (PC18).
 A propósito no hay función para borrar. Los archivos antiguos solo se listan y copian, al importarlos (comando importar_antiguos).
 """
 
@@ -76,6 +77,12 @@ def post_subida(clave, tipo):
         ],
         ExpiresIn=EXPIRA_SEGUNDOS,
     )
+
+
+def guardar(clave, contenido, tipo):
+    """PC18: sube el objeto desde el servidor (la API del ERP no tiene navegador que use post_subida)."""
+    _validar(clave)
+    _cliente().put_object(Bucket=settings.SPACES_BUCKET, Key=clave, Body=contenido, ContentType=tipo)
 
 
 def tamano_en_space(clave):

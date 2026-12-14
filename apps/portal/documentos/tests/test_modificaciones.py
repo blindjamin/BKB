@@ -69,6 +69,21 @@ class CrearYAdjuntarTests(ModificacionBase):
                 json.dumps({'nombre': 'a.pdf', 'tipo': 'application/pdf', 'tamano': 10, 'modificacion_id': str(m.pk)}),
                 content_type='application/json')
 
+    def test_proyecto_ligado_al_erp_no_crea_a_mano_pero_conserva_las_existentes(self):  # PC20
+        m = self.crear_mod(enviada=False)
+        self.proyecto.codigo_erp = 'OT-1'
+        self.proyecto.save()
+        self.client.force_login(self.personal)
+        url = reverse('documentos:crear_modificacion', args=[self.proyecto.pk])
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.assertEqual(self.client.post(url, {'titulo': 'N', 'descripcion': 'D'}).status_code, 403)
+        self.assertEqual(Modificacion.objects.count(), 1)
+        r = self.client.get(reverse('documentos:detalle_proyecto', args=[self.proyecto.pk]) + '?vista=modificaciones')
+        self.assertNotContains(r, 'Añadir modificación')
+        self.assertContains(r, 'se crean desde el ERP')
+        self.assertContains(r, m.titulo)
+        self.assertEqual(self.client.get(reverse('documentos:editar_modificacion', args=[m.pk])).status_code, 200)
+
     def test_encargado_bkb_crea_borrador(self):  # M1
         self.client.force_login(self.personal)
         r = self.client.post(reverse('documentos:crear_modificacion', args=[self.proyecto.pk]),

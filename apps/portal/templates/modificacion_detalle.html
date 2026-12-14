@@ -12,6 +12,7 @@
     <div class="archivos-meta">
         {% if m.enviada_en %}<span class="pastilla-flujo pastilla-flujo-{{ m.estado }}">{{ m.get_estado_display }}</span>{% else %}<span class="pastilla">Borrador</span>{% endif %}
         {% if m.enviada_en %}<span>Enviada el {{ m.enviada_en|date:"d-m-Y" }}</span>{% endif %}
+        {% if m.creada_por_nombre and es_personal %}<span>Enviada desde el ERP por {{ m.creada_por_nombre }}</span>{% endif %}
     </div>
 
     {% if not m.enviada_en and puede_editar %}

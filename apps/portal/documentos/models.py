@@ -60,6 +60,8 @@ class Proyecto(models.Model):
     eliminado_en = models.DateTimeField(null=True, blank=True)
     eliminado_por = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True,
                                       related_name='proyectos_eliminados')
+    # PC16: código del proyecto en el ERP; null (no '') para que los sin ligar no choquen en unique
+    codigo_erp = models.CharField(max_length=100, null=True, blank=True, unique=True)
 
     class Meta:
         ordering = ['nombre']
@@ -79,10 +81,12 @@ class Proyecto(models.Model):
     def finalizado(self):
         return self.finalizado_en is not None
 
-    def crear_hitos_estandar(self):  # A1
+    def crear_hitos_estandar(self, nombres=None, revision='Revisión'):  # A1, PC1i
+        """Sin lista, los 6 estándar. Con lista (del ERP), esos hitos y al final la Revisión con ese nombre."""
+        todos = HITOS_ESTANDAR if nombres is None else [*nombres, revision]
         Hito.objects.bulk_create([
-            Hito(proyecto=self, orden=n, nombre=nombre, es_revision=n == len(HITOS_ESTANDAR))
-            for n, nombre in enumerate(HITOS_ESTANDAR, 1)])
+            Hito(proyecto=self, orden=n, nombre=nombre, es_revision=n == len(todos))
+            for n, nombre in enumerate(todos, 1)])
 
     def revision_por_responder(self):
         """A5: la Revisión, si todos los hitos anteriores están cumplidos y el proyecto no está finalizado."""
@@ -155,6 +159,9 @@ class Modificacion(models.Model):  # M1, M9: sin límite por proyecto
     ip = models.GenericIPAddressField(null=True, blank=True)
     correos_enviados = models.PositiveSmallIntegerField(default=0)  # M6
     ultimo_correo_en = models.DateTimeField(null=True, blank=True)
+    # PC17, PC18: la que viene del ERP; origen_erp evita crearla dos veces, creada_por_nombre es quien la envió allá
+    origen_erp = models.CharField(max_length=100, null=True, blank=True, unique=True)
+    creada_por_nombre = models.CharField(max_length=200, blank=True, default='')
 
     class Meta:
         verbose_name = 'modificación'
@@ -261,6 +268,9 @@ class Accion(models.TextChoices):
     ARCHIVO_RESTAURADO = 'archivo_restaurado', 'Restauró el archivo'
     CARPETA_PAPELERA = 'carpeta_papelera', 'Envió la carpeta a la Papelera'
     CARPETA_RESTAURADA = 'carpeta_restaurada', 'Restauró la carpeta'
+    ERP_PROYECTO_CREADO = 'erp_proyecto_creado', 'Creó el proyecto desde el ERP'
+    ERP_PROYECTO_LIGADO = 'erp_proyecto_ligado', 'Ligó el proyecto al ERP'
+    ERP_PROYECTO_DESLIGADO = 'erp_proyecto_desligado', 'Desligó el proyecto del ERP'
 
 
 class RegistroAccion(models.Model):

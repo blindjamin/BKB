@@ -27,6 +27,8 @@ def crear_modificacion(request, pk):
     proyecto = get_object_or_404(proyectos_visibles(request.user), pk=pk)
     if not puede_editar_proyecto(request.user, proyecto):
         raise PermissionDenied('Solo los encargados BKB del proyecto crean modificaciones.')  # M1
+    if proyecto.codigo_erp:
+        raise PermissionDenied('Las modificaciones de este proyecto se crean desde el ERP.')  # PC20
     form = ModificacionForm(request.POST or None)
     if request.method == 'POST' and form.is_valid():
         form.instance.proyecto, form.instance.creada_por = proyecto, request.user
