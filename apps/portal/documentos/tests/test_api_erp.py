@@ -204,6 +204,15 @@ class LigarYDatosTests(ApiErpBase):
         self.p.save()
         self.assertEqual(self.post('ligar_proyecto', {'codigo_erp': 'OT-9'}, args=[self.p.pk]).status_code, 404)
 
+    def test_ver_proyecto_dice_a_quien_le_llega_el_correo(self):  # PC10
+        r = self.get('ver_proyecto', args=[self.p.pk])
+        self.assertEqual(r.json()['destinatarios'], self.p.correos_encargados())
+        self.assertIn('cli@empresa.cl', r.json()['destinatarios'])
+        self.assertEqual(self.get('ver_proyecto', args=[self.p.pk], auth={}).status_code, 401)
+        self.p.eliminado_en = timezone.now()
+        self.p.save()
+        self.assertEqual(self.get('ver_proyecto', args=[self.p.pk]).status_code, 404)
+
     def test_datos_cambia_nombre_y_termino_sin_tocar_encargados_ni_inicio(self):
         r = self.post('datos_proyecto', {'nombre': 'Renombrado', 'fecha_termino': '2027-03-01'}, args=[self.p.pk])
         self.assertEqual(r.status_code, 200, r.content)

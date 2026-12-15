@@ -187,6 +187,15 @@ def crear_proyecto(request):  # PC1, PC1b, PC1c
 
 
 @con_clave_erp  # antes que el método: sin clave configurada todo es 404
+@require_GET
+def ver_proyecto(request, pk):  # PC10: a quién le llegará el correo antes de enviar
+    proyecto = vivos().filter(pk=pk).first()
+    if not proyecto:
+        raise Http404
+    return JsonResponse({**_proyecto_json(proyecto), 'destinatarios': proyecto.correos_encargados()})
+
+
+@con_clave_erp  # antes que el método: sin clave configurada todo es 404
 @require_POST
 def ligar_proyecto(request, pk):  # PC1e: codigo_erp vacío = desligar
     proyecto = vivos().filter(pk=pk).first()
@@ -315,6 +324,7 @@ urlpatterns = [
     path('empresas/', empresas, name='empresas'),
     path('personal/', personal, name='personal'),
     path('proyectos/', crear_proyecto, name='crear_proyecto'),
+    path('proyectos/<uuid:pk>/', ver_proyecto, name='ver_proyecto'),
     path('proyectos/<uuid:pk>/ligar/', ligar_proyecto, name='ligar_proyecto'),
     path('proyectos/<uuid:pk>/datos/', datos_proyecto, name='datos_proyecto'),
     path('modificaciones/', crear_modificacion, name='crear_modificacion'),
