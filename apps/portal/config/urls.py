@@ -3,11 +3,13 @@ from django.urls import path, include
 from django.contrib.auth.views import LoginView, LogoutView, PasswordResetDoneView
 
 from accounts.views import OlvideContrasenaView
+from documentos import api_erp
 from documentos.cotizacion import cotizar
 from documentos.views import ver_certificado
 from gestion.views import CrearContrasenaView
 
 urlpatterns = [
+    path('api/erp/', include((api_erp.urlpatterns, 'api_erp'))),  # PC19
     path('', include('documentos.urls')),
     path('login/', LoginView.as_view(template_name='login.html', redirect_authenticated_user=True), name='login'),
     path('logout/', LogoutView.as_view(), name='logout'),

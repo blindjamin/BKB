@@ -27,6 +27,8 @@ def crear_modificacion(request, pk):
     proyecto = get_object_or_404(proyectos_visibles(request.user), pk=pk)
     if not puede_editar_proyecto(request.user, proyecto):
         raise PermissionDenied('Solo los encargados BKB del proyecto crean modificaciones.')  # M1
+    if proyecto.codigo_erp:
+        raise PermissionDenied('Las modificaciones de este proyecto se crean desde el ERP.')  # PC20
     form = ModificacionForm(request.POST or None)
     if request.method == 'POST' and form.is_valid():
         form.instance.proyecto, form.instance.creada_por = proyecto, request.user
@@ -71,20 +73,26 @@ def detalle_modificacion(request, pk):
     })
 
 
+def marcar_enviada(m, **campos):
+    """M1, M6: el UPDATE condicional impide enviarla dos veces; el primer correo cuenta. `campos` se guardan
+    en el mismo UPDATE (título y descripción finales). False si ya estaba enviada; si no, `m` queda al día."""
+    ahora = timezone.now()
+    enviada = Modificacion.objects.filter(pk=m.pk, enviada_en__isnull=True).update(
+        enviada_en=ahora, correos_enviados=1, ultimo_correo_en=ahora, **campos)
+    if enviada:
+        m.refresh_from_db()
+    return bool(enviada)
+
+
 @login_required
 @require_POST
 def enviar_modificacion(request, pk):
     m = get_object_or_404(modificaciones_visibles(request.user), pk=pk)
     if not puede_editar_proyecto(request.user, m.proyecto):
         raise PermissionDenied('Solo los encargados BKB del proyecto envían modificaciones.')  # M1
-    ahora = timezone.now()
-    # M1, M6: el UPDATE condicional impide enviarla dos veces; el primer correo cuenta
-    enviada = Modificacion.objects.filter(pk=m.pk, enviada_en__isnull=True).update(
-        enviada_en=ahora, correos_enviados=1, ultimo_correo_en=ahora)
-    if not enviada:
+    if not marcar_enviada(m):
         messages.error(request, 'La modificación ya fue enviada.')
         return redirect('documentos:detalle_modificacion', pk=m.pk)
-    m.refresh_from_db()
     enviado = correos.avisar_modificacion(m, _base(request))
     correos._avisar_si_falla(request, enviado, 'la modificación')  # V6
     if enviado:  # la confirmación solo si el correo al cliente salió de verdad

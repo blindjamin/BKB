@@ -170,16 +170,21 @@ def crear_carpeta(request, pk):
     arbol = Arbol(proyecto)
     padre = arbol.get(request.POST.get('padre'))
     try:
-        nombre = validar_nombre(request.POST.get('nombre'))
-        if arbol.nivel(padre) >= MAX_NIVELES:
-            raise ValueError(f'No se pueden crear más de {MAX_NIVELES} niveles de carpetas.')
-        if hermana(proyecto, padre, nombre):
-            raise ValueError(f'Ya existe una carpeta llamada "{nombre}" aquí.')
+        carpeta = crear(proyecto, arbol, padre, request.POST.get('nombre'), request.user)
     except ValueError as e:
         messages.error(request, str(e))
         return redirect(_url(proyecto, padre))
-    carpeta = Carpeta.objects.create(proyecto=proyecto, padre=padre, nombre=nombre, creado_por=request.user)
     return _volver(request, proyecto, carpeta)
+
+
+def crear(proyecto, arbol, padre, nombre, usuario):
+    """La carpeta nueva dentro de `padre` (None = raíz), o ValueError con el motivo (C1 a C3)."""
+    nombre = validar_nombre(nombre)
+    if arbol.nivel(padre) >= MAX_NIVELES:
+        raise ValueError(f'No se pueden crear más de {MAX_NIVELES} niveles de carpetas.')
+    if hermana(proyecto, padre, nombre):
+        raise ValueError(f'Ya existe una carpeta llamada "{nombre}" aquí.')
+    return Carpeta.objects.create(proyecto=proyecto, padre=padre, nombre=nombre, creado_por=usuario)
 
 
 @login_required
@@ -189,6 +194,11 @@ def eliminar_carpeta(request, pk):
     carpeta = _carpeta(request.user, pk)
     _a_papelera(carpeta, request.user, timezone.now())
     return redirect(_url(carpeta.proyecto, carpeta.padre))
+
+
+def archivos_a_papelera(archivos, usuario, proyecto, ahora):
+    Archivo.objects.filter(pk__in=[a.pk for a in archivos]).update(eliminado_en=ahora, eliminado_por=usuario)
+    registrar(usuario, Accion.ARCHIVO_PAPELERA, archivos, proyecto)
 
 
 def _a_papelera(carpeta, usuario, ahora):
@@ -212,15 +222,18 @@ def renombrar_carpeta(request, pk):
     _solo_estructura(request.user, 'renombrar carpetas')
     carpeta = _carpeta(request.user, pk)
     try:
-        nombre = validar_nombre(request.POST.get('nombre'))
-        if hermana(carpeta.proyecto, carpeta.padre, nombre, excluir=carpeta.pk):
-            raise ValueError(f'Ya existe una carpeta llamada "{nombre}" en ese lugar.')  # R1
+        renombrar(carpeta, request.POST.get('nombre'))
     except ValueError as e:
         messages.error(request, str(e))
-    else:
-        carpeta.nombre = nombre
-        carpeta.save(update_fields=['nombre'])
     return _volver(request, carpeta.proyecto, carpeta)
+
+
+def renombrar(carpeta, nombre):
+    nombre = validar_nombre(nombre)
+    if hermana(carpeta.proyecto, carpeta.padre, nombre, excluir=carpeta.pk):
+        raise ValueError(f'Ya existe una carpeta llamada "{nombre}" en ese lugar.')  # R1
+    carpeta.nombre = nombre
+    carpeta.save(update_fields=['nombre'])
 
 
 @login_required
@@ -262,14 +275,20 @@ def renombrar_archivo(request, pk):
     # Los mismos de la lista: disponibles, sin borrar y sin adjuntos de modificación (R5)
     if not archivos_visibles(request.user, archivo.proyecto).filter(pk=archivo.pk).exists():
         raise Http404('Archivo no encontrado.')
-    base = (request.POST.get('nombre') or '').strip()
+    try:
+        renombrar_archivo_a(archivo, request.POST.get('nombre'))
+    except ValueError as e:
+        messages.error(request, str(e))
+    return redirect(_url(archivo.proyecto, archivo.carpeta))
+
+
+def renombrar_archivo_a(archivo, base):
+    base = (base or '').strip()
     extension = os.path.splitext(archivo.nombre_original)[1]  # R2: la extensión no cambia
     if not base or len(base + extension) > 255 or '/' in base or '\\' in base:
-        messages.error(request, 'El nombre no es válido (no puede estar vacío ni tener / o \\).')
-    else:
-        archivo.nombre_original = base + extension
-        archivo.save(update_fields=['nombre_original'])
-    return redirect(_url(archivo.proyecto, archivo.carpeta))
+        raise ValueError('El nombre no es válido (no puede estar vacío ni tener / o \\).')
+    archivo.nombre_original = base + extension
+    archivo.save(update_fields=['nombre_original'])
 
 
 @login_required
@@ -304,9 +323,9 @@ def mover_archivos(request, pk):
 MAX_ARCHIVOS_COPIA = 200  # ponytail: cada archivo es un copy_object en el pedido; más, una tarea en segundo plano
 
 
-def _copiar_archivo(archivo, carpeta, nombre, usuario):
+def _copiar_archivo(archivo, carpeta, nombre, usuario, modificacion=None):
     nuevo = Archivo(proyecto=archivo.proyecto, carpeta=carpeta, nombre_original=nombre[:255], tamano=archivo.tamano,
-                    tipo=archivo.tipo, subido_por=usuario, estado=EstadoArchivo.DISPONIBLE)
+                    tipo=archivo.tipo, subido_por=usuario, estado=EstadoArchivo.DISPONIBLE, modificacion=modificacion)
     nuevo.clave_space = storage.clave_para(archivo.proyecto, nuevo)  # el UUID ya existe antes de guardar
     storage.copiar(archivo.clave_space, nuevo.clave_space)
     nuevo.save()
@@ -384,8 +403,7 @@ def eliminar_elementos(request, pk):
     archivos = list(archivos_visibles(request.user, proyecto).filter(pk__in=_ids(request, 'archivos')))
     propios = [a.pk for a in archivos if puede_borrar(request.user, a)]
     ahora = timezone.now()
-    Archivo.objects.filter(pk__in=propios).update(eliminado_en=ahora, eliminado_por=request.user)
-    registrar(request.user, Accion.ARCHIVO_PAPELERA, [a for a in archivos if a.pk in propios], proyecto)
+    archivos_a_papelera([a for a in archivos if a.pk in propios], request.user, proyecto, ahora)
     n, ajenos = len(propios), len(archivos) - len(propios)
     carpetas = _ids(request, 'carpetas')
     if carpetas:
@@ -404,14 +422,8 @@ def eliminar_elementos(request, pk):
     return _volver(request, proyecto)
 
 
-@login_required
-@require_POST
-def restaurar_elementos(request, pk):
-    """P2: saca de la Papelera. Cada cosa vuelve a su lugar; si ese lugar también está en la Papelera, a la raíz.
-    Una carpeta vuelve con lo que se eliminó junto con ella (misma hora), no con lo que ya estaba eliminado antes."""
-    if not puede_subir(request.user):
-        raise PermissionDenied('No tienes permisos para restaurar.')
-    proyecto = get_object_or_404(proyectos_visibles(request.user), pk=pk)
+def restaurar(proyecto, usuario, archivos, carpetas, puede=lambda a: True):
+    """P2: saca de la Papelera los ids dados. Devuelve (restaurados, archivos que `puede` no deja restaurar)."""
     todas = {c.pk: c for c in proyecto.carpetas.all()}
     hijos = defaultdict(list)
     for c in todas.values():
@@ -423,9 +435,9 @@ def restaurar_elementos(request, pk):
     n = ajenos = 0
     restaurados = []  # (acción, elemento) para el historial
     with transaction.atomic():
-        for a in proyecto.archivos.filter(pk__in=_ids(request, 'archivos'), eliminado_en__isnull=False,
+        for a in proyecto.archivos.filter(pk__in=archivos, eliminado_en__isnull=False,
                                           modificacion__isnull=True):
-            if not puede_borrar(request.user, a):  # quien puede eliminarlo, puede restaurarlo
+            if not puede(a):
                 ajenos += 1
                 continue
             if not viva(a.carpeta_id):
@@ -434,9 +446,6 @@ def restaurar_elementos(request, pk):
             a.save(update_fields=['carpeta', 'eliminado_en', 'eliminado_por'])
             restaurados.append((Accion.ARCHIVO_RESTAURADO, a))
             n += 1
-        carpetas = _ids(request, 'carpetas')
-        if carpetas:
-            _solo_estructura(request.user, 'restaurar carpetas')
         for cid in carpetas:
             c = todas.get(cid)
             if not c or c.eliminado_en is None:
@@ -457,7 +466,22 @@ def restaurar_elementos(request, pk):
             restaurados.append((Accion.CARPETA_RESTAURADA, c))
             n += 1
         for accion, x in restaurados:
-            registrar(request.user, accion, x, proyecto)
+            registrar(usuario, accion, x, proyecto)
+    return n, ajenos
+
+
+@login_required
+@require_POST
+def restaurar_elementos(request, pk):
+    """P2: saca de la Papelera. Cada cosa vuelve a su lugar; si ese lugar también está en la Papelera, a la raíz.
+    Una carpeta vuelve con lo que se eliminó junto con ella (misma hora), no con lo que ya estaba eliminado antes."""
+    if not puede_subir(request.user):
+        raise PermissionDenied('No tienes permisos para restaurar.')
+    proyecto = get_object_or_404(proyectos_visibles(request.user), pk=pk)
+    if _ids(request, 'carpetas'):
+        _solo_estructura(request.user, 'restaurar carpetas')
+    n, ajenos = restaurar(proyecto, request.user, _ids(request, 'archivos'), _ids(request, 'carpetas'),
+                          lambda a: puede_borrar(request.user, a))  # quien puede eliminarlo, puede restaurarlo
     if n:
         messages.success(request, f'Se restaur{"aron" if n != 1 else "ó"} {_plural(n, "elemento", "elementos")}.')
     if ajenos:
