@@ -255,11 +255,7 @@ def editar_hitos(request, pk):
     revision = proyecto.hitos.filter(es_revision=True).first()
     revision_nombre = request.POST.get('revision_nombre', '').strip()[:200] or (revision.nombre if revision else '')
     if request.method == 'POST' and formset.is_valid():
-        with transaction.atomic():
-            Proyecto.objects.select_for_update().get(pk=proyecto.pk)
-            formset.guardar()
-            if revision:
-                proyecto.hitos.filter(es_revision=True).update(nombre=revision_nombre)
+        proyecto.guardar_hitos(formset, revision_nombre)
         messages.success(request, 'Hitos actualizados.')
         return redirect(url)
     return render(request, 'hitos_form.html', {
@@ -460,14 +456,7 @@ def avanzar_hito(request, pk):
     proyecto = get_object_or_404(proyectos_visibles(request.user), pk=pk)
     if not puede_editar_proyecto(request.user, proyecto):
         raise PermissionDenied("No tienes permisos para marcar hitos.")  # E3
-    with transaction.atomic():
-        Proyecto.objects.select_for_update().get(pk=proyecto.pk)  # serializa las operaciones de hitos del proyecto
-        # A5: la Revisión la responde el cliente
-        hito = proyecto.hitos.filter(cumplido_en__isnull=True, es_revision=False).order_by('orden').first()
-        if hito:
-            hito.cumplido_en = timezone.now()
-            hito.cumplido_por = request.user
-            hito.save(update_fields=['cumplido_en', 'cumplido_por'])
+    hito = proyecto.marcar_siguiente_hito(request.user)
     if hito:
         correos_raw = request.POST.get('correos', '').strip()
         if correos_raw:
@@ -502,16 +491,10 @@ def retroceder_hito(request, pk):
     proyecto = get_object_or_404(proyectos_visibles(request.user), pk=pk)
     if not puede_editar_proyecto(request.user, proyecto):
         raise PermissionDenied("No tienes permisos para deshacer hitos.")  # E3
-    with transaction.atomic():
-        proyecto = Proyecto.objects.select_for_update().get(pk=proyecto.pk)  # serializa; lee finalizado_en ya bloqueado
-        if proyecto.finalizado:  # A6
-            messages.error(request, 'El proyecto está finalizado: los hitos no se pueden deshacer.')
-            return _a_hitos(proyecto)
-        hito = proyecto.hitos.filter(cumplido_en__isnull=False).order_by('-orden').first()
-        if hito:
-            hito.cumplido_en = None
-            hito.cumplido_por = None
-            hito.save(update_fields=['cumplido_en', 'cumplido_por'])
+    finalizado, hito = proyecto.deshacer_ultimo_hito()
+    if finalizado:  # A6
+        messages.error(request, 'El proyecto está finalizado: los hitos no se pueden deshacer.')
+        return _a_hitos(proyecto)
     if hito:
         messages.success(request, f'Hito "{hito.nombre}" deshecho.')
     return _a_hitos(proyecto)

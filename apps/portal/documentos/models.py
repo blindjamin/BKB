@@ -2,9 +2,10 @@ import uuid
 import zlib
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.db.models import Q
 from django.db.models.functions import Lower
+from django.utils import timezone
 
 
 def _uuid_pk():
@@ -87,6 +88,35 @@ class Proyecto(models.Model):
         Hito.objects.bulk_create([
             Hito(proyecto=self, orden=n, nombre=nombre, es_revision=n == len(todos))
             for n, nombre in enumerate(todos, 1)])
+
+    def marcar_siguiente_hito(self, usuario):
+        """Marca el primer hito pendiente que no es la Revisión (A5: esa la responde el cliente). None si no queda."""
+        with transaction.atomic():
+            Proyecto.objects.select_for_update().get(pk=self.pk)  # serializa las operaciones de hitos del proyecto
+            hito = self.hitos.filter(cumplido_en__isnull=True, es_revision=False).order_by('orden').first()
+            if hito:
+                hito.cumplido_en, hito.cumplido_por = timezone.now(), usuario
+                hito.save(update_fields=['cumplido_en', 'cumplido_por'])
+        return hito
+
+    def deshacer_ultimo_hito(self):
+        """(finalizado, hito): A6, finalizado no se deshace; hito es el deshecho (None si no había ninguno)."""
+        with transaction.atomic():
+            actual = Proyecto.objects.select_for_update().get(pk=self.pk)  # lee finalizado_en ya bloqueado
+            if actual.finalizado:
+                return True, None
+            hito = self.hitos.filter(cumplido_en__isnull=False).order_by('-orden').first()
+            if hito:
+                hito.cumplido_en = hito.cumplido_por = None
+                hito.save(update_fields=['cumplido_en', 'cumplido_por'])
+        return False, hito
+
+    def guardar_hitos(self, formset, revision_nombre):
+        """Guarda un HitoFormSet ya válido; la Revisión solo cambia de nombre (A2)."""
+        with transaction.atomic():
+            Proyecto.objects.select_for_update().get(pk=self.pk)
+            formset.guardar()
+            self.hitos.filter(es_revision=True).update(nombre=revision_nombre)
 
     def revision_por_responder(self):
         """A5: la Revisión, si todos los hitos anteriores están cumplidos y el proyecto no está finalizado."""

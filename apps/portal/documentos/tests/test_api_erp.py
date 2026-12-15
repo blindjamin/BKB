@@ -11,7 +11,8 @@ from django.utils import timezone
 
 from accounts.models import Rol, Usuario
 from documentos import storage
-from documentos.models import Accion, Archivo, EstadoArchivo, EstadoModificacion, Modificacion, Proyecto, RegistroAccion
+from documentos.models import (Accion, Archivo, Carpeta, DescargaLog, EstadoArchivo, EstadoModificacion, Hito, Modificacion,
+                               Proyecto, RechazoRevision, RegistroAccion)
 from documentos.tests.ayudantes import crear_empresa, crear_proyecto
 
 CLAVE = 'clave-del-erp'
@@ -230,6 +231,189 @@ class LigarYDatosTests(ApiErpBase):
         self.assertEqual(self.p.nombre, 'Existente')
 
 
+
+
+class ProyectoLigadoBase(ApiErpBase):
+    def setUp(self):
+        super().setUp()
+        self.p = crear_proyecto(self.empresa, self.cliente, nombre='Ligado', codigo_erp='OT-7')
+        self.p.encargados_bkb.add(self.personal)
+        self.p.crear_hitos_estandar(['Diseño', 'Montaje'])
+
+    def hitos(self):
+        return list(self.p.hitos.all())
+
+
+class ProyectoCompletoTests(ProyectoLigadoBase):
+    def test_ver_proyecto_trae_hitos_encargados_y_revision(self):
+        self.p.marcar_siguiente_hito(self.personal)
+        RechazoRevision.objects.create(proyecto=self.p, usuario=self.cliente, motivo='Falta algo')
+        j = self.get('ver_proyecto', args=[self.p.pk]).json()
+        self.assertEqual(j['codigo_erp'], 'OT-7')
+        self.assertEqual((j['fecha_inicio'], j['fecha_termino']), ('2026-01-01', '2026-12-31'))
+        self.assertEqual([e['email'] for e in j['encargados']], ['cli@empresa.cl'])
+        self.assertEqual(j['encargados_bkb'], [str(self.personal.pk)])
+        self.assertEqual([(h['nombre'], h['es_revision'], h['cumplido_por']) for h in j['hitos']],
+                         [('Diseño', False, 'Ana BKB'), ('Montaje', False, None), ('Revisión', True, None)])
+        self.assertEqual(j['rechazos_revision'][0]['motivo'], 'Falta algo')
+        self.assertEqual(j['revision'], {'aceptada_en': None, 'aceptada_por': None})
+        self.assertIsNone(j['finalizado_en'])
+
+
+class HitosApiTests(ProyectoLigadoBase):
+    def test_avanzar_marca_el_siguiente_nunca_la_revision_y_avisa_si_se_pide(self):
+        r = self.post('avanzar_hito', {'avisar': True}, args=[self.p.pk])
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.json()['hitos'][0]['cumplido_por'], 'ERP BKB')
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, [self.cliente.email])
+        mail.outbox.clear()
+        self.post('avanzar_hito', {'avisar': False}, args=[self.p.pk])
+        self.assertEqual(mail.outbox, [])
+        r = self.post('avanzar_hito', {}, args=[self.p.pk])  # solo queda la Revisión: la responde el cliente
+        self.assertEqual(r.status_code, 409)
+        self.assertFalse(self.hitos()[-1].cumplido)
+
+    def test_retroceder_deshace_el_ultimo_y_no_si_esta_finalizado(self):  # A6
+        self.assertEqual(self.post('retroceder_hito', {}, args=[self.p.pk]).status_code, 409)  # nada que deshacer
+        self.post('avanzar_hito', {}, args=[self.p.pk])
+        self.assertEqual(self.post('retroceder_hito', {}, args=[self.p.pk]).status_code, 200)
+        self.assertFalse(self.hitos()[0].cumplido)
+        self.post('avanzar_hito', {}, args=[self.p.pk])
+        self.p.finalizado_en = timezone.now()
+        self.p.save()
+        self.assertEqual(self.post('retroceder_hito', {}, args=[self.p.pk]).status_code, 409)
+        self.assertTrue(self.hitos()[0].cumplido)
+
+    def test_editar_renombra_agrega_quita_y_reordena_dejando_la_revision_al_final(self):
+        d, m, rev = self.hitos()
+        r = self.post('editar_hitos', {'hitos': [{'nombre': 'Nuevo'}, {'id': str(m.pk), 'nombre': 'Montaje 2'}],
+                                       'revision_nombre': 'Aceptación'}, args=[self.p.pk])
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual([(h.orden, h.nombre, h.es_revision) for h in self.hitos()],
+                         [(1, 'Nuevo', False), (2, 'Montaje 2', False), (3, 'Aceptación', True)])
+        self.assertFalse(Hito.objects.filter(pk=d.pk).exists())  # Diseño no venía: se quitó
+        self.assertEqual(Hito.objects.get(pk=rev.pk).orden, 3)
+
+    def test_editar_no_quita_cumplidos_ni_los_pone_tras_pendientes_ni_si_finalizado(self):  # A2, A4
+        d, m, _ = self.hitos()
+        self.p.marcar_siguiente_hito(self.personal)
+        r = self.post('editar_hitos', {'hitos': [{'id': str(m.pk), 'nombre': 'Montaje'}]}, args=[self.p.pk])
+        self.assertEqual((r.status_code, 'hitos' in r.json()['errores']), (400, True))  # quitar uno cumplido
+        r = self.post('editar_hitos', {'hitos': [{'id': str(m.pk), 'nombre': 'Montaje'}, {'id': str(d.pk), 'nombre': 'Diseño'}]},
+                      args=[self.p.pk])
+        self.assertEqual(r.status_code, 400)  # el cumplido quedaría después del pendiente
+        r = self.post('editar_hitos', {'hitos': [{'id': str(d.pk), 'nombre': 'a'}, {'nombre': 'A'}]}, args=[self.p.pk])
+        self.assertEqual(r.status_code, 400)  # nombres repetidos (_validar_hitos)
+        self.assertEqual([h.nombre for h in self.hitos()], ['Diseño', 'Montaje', 'Revisión'])
+        self.p.finalizado_en = timezone.now()
+        self.p.save()
+        r = self.post('editar_hitos', {'hitos': [{'id': str(d.pk), 'nombre': 'Diseño'}]}, args=[self.p.pk])
+        self.assertEqual(r.status_code, 409)
+
+
+class EncargadosApiTests(ProyectoLigadoBase):
+    def test_cambia_encargados_bkb_inicio_e_invita_al_nuevo(self):
+        otro = Usuario.objects.create_user('otro@bkb.cl', 'Clave123!', rol=Rol.PERSONAL, nombre='Otro')
+        r = self.post('editar_encargados', {
+            'encargados': [{'nombre': 'Nuevo', 'email': 'nuevo@empresa.cl'}], 'encargados_bkb': [str(otro.pk)],
+            'fecha_inicio': '2026-03-01'}, args=[self.p.pk])
+        self.assertEqual(r.status_code, 200, r.content)
+        self.p.refresh_from_db()
+        self.assertEqual([u.email for u in self.p.encargados.all()], ['nuevo@empresa.cl'])  # el anterior se quitó
+        self.assertEqual(list(self.p.encargados_bkb.all()), [otro])
+        self.assertEqual(self.p.fecha_inicio, date(2026, 3, 1))
+        self.assertIn('Invitación al Portal BKB', [m.subject for m in mail.outbox])
+
+    def test_exige_uno_no_acepta_personal_ni_inicio_posterior_al_termino(self):  # E2, E5, A3
+        for datos, campo in (({'encargados': []}, 'encargados'),
+                             ({'encargados': [{'nombre': 'x', 'email': self.personal.email}]}, 'encargados-0-email'),
+                             ({'encargados': [{'nombre': 'x', 'email': self.cliente.email}], 'fecha_inicio': '2027-01-01'},
+                              'fecha_termino')):
+            r = self.post('editar_encargados', datos, args=[self.p.pk])
+            self.assertEqual(r.status_code, 400, datos)
+            self.assertIn(campo, r.json()['errores'])
+        self.assertEqual(list(self.p.encargados.all()), [self.cliente])
+
+
+class ArchivosApiTests(ProyectoLigadoBase):
+    def pdf(self, nombre='plano.pdf', datos=b'%PDF'):
+        return SimpleUploadedFile(nombre, datos, content_type='application/pdf')
+
+    def subir(self, **extra):
+        return self.post('archivos_proyecto', {'archivos': [self.pdf()], **extra}, args=[self.p.pk], multipart=True)
+
+    def carpeta(self, nombre='Planos', padre=None):
+        r = self.post('crear_carpeta_erp', {'nombre': nombre, 'padre': padre}, args=[self.p.pk])
+        return r.json()['carpeta']['id'] if r.status_code == 201 else r
+
+    def test_sube_a_una_carpeta_y_el_listado_no_trae_adjuntos_de_modificaciones(self):
+        cid = self.carpeta()
+        r = self.subir(carpeta=cid)
+        self.assertEqual(r.status_code, 201, r.content)
+        a = Archivo.objects.get()
+        self.assertEqual((str(a.carpeta_id), a.estado, a.subido_por.email), (cid, EstadoArchivo.DISPONIBLE, 'sistema-erp@empresabkb.cl'))
+        self.assertEqual(self.s3.put_object.call_args.kwargs['Key'], a.clave_space)
+        Archivo.objects.create(proyecto=self.p, nombre_original='adj.pdf', clave_space='portal-dev/x', tamano=1, tipo='a',
+                               subido_por=a.subido_por, estado=EstadoArchivo.DISPONIBLE,
+                               modificacion=Modificacion.objects.create(proyecto=self.p, titulo='t', descripcion='d', creada_por=a.subido_por))
+        j = self.get('archivos_proyecto', args=[self.p.pk]).json()
+        self.assertEqual([x['nombre'] for x in j['archivos']], ['plano.pdf'])
+        self.assertEqual(j['carpetas'], [{'id': cid, 'nombre': 'Planos', 'padre': None}])
+
+    def test_rechaza_extension_vacio_y_carpeta_ajena(self):
+        for archivo in (SimpleUploadedFile('virus.exe', b'x'), SimpleUploadedFile('vacio.pdf', b'')):
+            r = self.post('archivos_proyecto', {'archivos': [archivo]}, args=[self.p.pk], multipart=True)
+            self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.subir(carpeta='no-es-uuid').status_code, 400)
+        self.assertFalse(Archivo.objects.exists())
+
+    def test_carpetas_validan_nombre_duplicado_y_profundidad(self):  # C1 a C3
+        self.assertEqual(self.post('crear_carpeta_erp', {'nombre': 'a/b'}, args=[self.p.pk]).status_code, 400)
+        self.carpeta('Planos')
+        self.assertEqual(self.post('crear_carpeta_erp', {'nombre': 'planos'}, args=[self.p.pk]).status_code, 400)
+        padre = None
+        for n in range(8):
+            padre = self.carpeta(f'n{n}', padre)
+        self.assertEqual(self.post('crear_carpeta_erp', {'nombre': 'tope', 'padre': padre}, args=[self.p.pk]).status_code, 400)
+
+    def test_renombrar_mover_papelera_y_restaurar(self):
+        cid, c2 = self.carpeta('A'), self.carpeta('B')
+        aid = str(Archivo.objects.get(pk=self.subir(carpeta=cid).json()['archivos'][0]['id']).pk)
+        def el(**d):
+            return self.post('elementos', d, args=[self.p.pk])
+        self.assertEqual(el(accion='renombrar', archivos=[aid], nombre='plano final.pdf').status_code, 200)
+        self.assertEqual(Archivo.objects.get().nombre_original, 'plano final.pdf')  # la extensión no se duplica
+        self.assertEqual(el(accion='renombrar', carpetas=[cid], nombre='B').status_code, 400)  # R1: ya existe
+        self.assertEqual(el(accion='mover', carpetas=[cid], destino=cid).status_code, 400)  # R3: dentro de sí misma
+        self.assertEqual(el(accion='mover', archivos=[aid], destino=c2).status_code, 200)
+        self.assertEqual(str(Archivo.objects.get().carpeta_id), c2)
+        self.assertEqual(el(accion='papelera', carpetas=[c2]).status_code, 200)  # con su archivo
+        self.assertTrue(Archivo.objects.get().eliminado_en)
+        j = self.get('archivos_proyecto', args=[self.p.pk]).json()
+        self.assertEqual([c['nombre'] for c in j['papelera']['carpetas']], ['B'])
+        self.assertEqual(j['papelera']['archivos'], [])  # se fue con la carpeta
+        self.carpeta('B')  # mientras tanto nace otra igual
+        self.assertEqual(el(accion='restaurar', carpetas=[c2]).status_code, 200)
+        self.assertEqual(Carpeta.objects.get(pk=c2).nombre, 'B (2)')  # nombre_libre
+        self.assertIsNone(Archivo.objects.get().eliminado_en)
+        self.assertEqual(list(RegistroAccion.objects.order_by('fecha').values_list('accion', flat=True)),
+                         [Accion.CARPETA_PAPELERA, Accion.CARPETA_RESTAURADA])
+        self.assertEqual(el(accion='papelera', archivos=[aid]).status_code, 200)
+        self.assertEqual(el(accion='restaurar', archivos=[aid]).status_code, 200)
+        self.assertEqual(el(accion='papelera', archivos=[str(self.p.pk)]).status_code, 400)  # id ajeno
+        self.assertEqual(el(accion='baila', archivos=[aid]).status_code, 400)
+
+    def test_descarga_firma_y_registra_con_el_usuario_erp(self):
+        aid = self.subir().json()['archivos'][0]['id']
+        self.s3.generate_presigned_url.return_value = 'https://space/firmada'
+        r = self.get('descarga_archivo', args=[aid])
+        self.assertEqual(r.json(), {'url': 'https://space/firmada'})
+        self.assertEqual(DescargaLog.objects.get().usuario.email, 'sistema-erp@empresabkb.cl')
+        Archivo.objects.update(eliminado_en=timezone.now())
+        self.assertEqual(self.get('descarga_archivo', args=[aid]).status_code, 404)
+
+
 class ModificacionesTests(ApiErpBase):
     def setUp(self):
         super().setUp()
@@ -238,57 +422,121 @@ class ModificacionesTests(ApiErpBase):
 
     def datos(self, **extra):
         return {'proyecto': str(self.p.pk), 'titulo': 'Cambiar tablero', 'descripcion': 'Detalle',
-                'origen_erp': 'MOD-1', 'creada_por_nombre': 'Pedro ERP',
-                'archivos': SimpleUploadedFile('plano.pdf', b'%PDF-1.4', content_type='application/pdf'), **extra}
+                'origen_erp': 'MOD-1', 'creada_por_nombre': 'Pedro ERP', **extra}
 
-    def test_se_crea_y_se_envia_con_adjunto_y_sale_el_correo(self):
-        r = self.post('crear_modificacion', self.datos(), multipart=True)
+    def borrador(self, **extra):
+        return self.post('crear_modificacion', self.datos(**extra)).json()['id']
+
+    def adjuntar(self, mid, nombre='plano.pdf'):
+        return self.post('subir_adjuntos', {'archivos': [SimpleUploadedFile(nombre, b'%PDF', content_type='application/pdf')]},
+                         args=[mid], multipart=True)
+
+    def test_crea_un_borrador_sin_enviar_ni_mandar_correos(self):
+        r = self.post('crear_modificacion', self.datos())
         self.assertEqual(r.status_code, 201, r.content)
-        self.assertEqual(r.json()['destinatarios'], [self.cliente.email])
         m = Modificacion.objects.get()
-        self.assertEqual((m.origen_erp, m.creada_por_nombre, m.correos_enviados, m.estado),
-                         ('MOD-1', 'Pedro ERP', 1, EstadoModificacion.PENDIENTE))
-        self.assertIsNotNone(m.enviada_en)
+        self.assertEqual((m.origen_erp, m.creada_por_nombre, m.correos_enviados, m.enviada_en),
+                         ('MOD-1', 'Pedro ERP', 0, None))
         self.assertEqual(m.creada_por.email, 'sistema-erp@empresabkb.cl')
-        a = Archivo.objects.get()
-        self.assertEqual((a.estado, a.modificacion, a.clave_space.startswith(f'portal-dev/{self.p.pk}/')),
-                         (EstadoArchivo.DISPONIBLE, m, True))
-        self.assertEqual(self.s3.put_object.call_args.kwargs['Key'], a.clave_space)
-        cliente, ingenieria = mail.outbox
-        self.assertEqual(cliente.to, [self.cliente.email])
-        self.assertEqual(cliente.attachments[0][0], 'plano.pdf')
-        self.assertEqual(ingenieria.to, ING)
+        self.assertEqual(mail.outbox, [])
+        # también acepta el formulario de antes
+        self.assertEqual(self.post('crear_modificacion', self.datos(origen_erp='MOD-2'), multipart=True).status_code, 201)
 
     def test_el_mismo_origen_erp_crea_una_sola(self):
-        a = self.post('crear_modificacion', self.datos(), multipart=True)
-        mail.outbox.clear()
-        b = self.post('crear_modificacion', self.datos(), multipart=True)
+        a = self.post('crear_modificacion', self.datos())
+        b = self.post('crear_modificacion', self.datos())
         self.assertEqual((a.status_code, b.status_code), (201, 200))
         self.assertEqual(a.json()['id'], b.json()['id'])
         self.assertEqual(Modificacion.objects.count(), 1)
-        self.assertEqual(Archivo.objects.count(), 1)
-        self.assertEqual(mail.outbox, [])
-
-    def test_si_falla_una_subida_no_se_crea_nada_ni_se_borra_del_space(self):
-        self.s3.put_object.side_effect = [None, RuntimeError('Space caído')]
-        r = self.post('crear_modificacion', {**self.datos(), 'archivos': [
-            SimpleUploadedFile('a.pdf', b'1'), SimpleUploadedFile('b.pdf', b'2')]}, multipart=True)
-        self.assertEqual(r.status_code, 502)
-        self.assertFalse(Modificacion.objects.exists() or Archivo.objects.exists())
-        self.s3.delete_object.assert_not_called()  # docs/04: el portal nunca borra del Space
-        self.assertEqual(mail.outbox, [])
 
     def test_validaciones(self):
         for cambio in ({'titulo': ''}, {'creada_por_nombre': ''}, {'proyecto': 'no-es-uuid'},
-                       {'archivos': SimpleUploadedFile('virus.exe', b'x')}):
-            self.assertEqual(self.post('crear_modificacion', self.datos(**cambio), multipart=True).status_code, 400, cambio)
+                       {'copiar_adjuntos_de': 'no-es-uuid'}):
+            self.assertEqual(self.post('crear_modificacion', self.datos(**cambio)).status_code, 400, cambio)
         self.assertFalse(Modificacion.objects.exists())
 
+    def test_proyecto_en_la_papelera_no_recibe_modificaciones(self):
+        self.p.eliminado_en = timezone.now()
+        self.p.save()
+        self.assertEqual(self.post('crear_modificacion', self.datos()).status_code, 400)
+
+    def test_adjuntos_se_suben_se_listan_y_se_quitan_a_la_papelera(self):
+        mid = self.borrador()
+        r = self.adjuntar(mid)
+        self.assertEqual(r.status_code, 201, r.content)
+        aid = r.json()[0]['id']
+        self.assertEqual(r.json()[0]['nombre'], 'plano.pdf')
+        a = Archivo.objects.get()
+        self.assertEqual((a.estado, str(a.modificacion_id), a.carpeta), (EstadoArchivo.DISPONIBLE, mid, None))
+        self.assertEqual([x['id'] for x in self.get('estado_modificacion', args=[mid]).json()['adjuntos']], [aid])
+        self.assertEqual(self.adjuntar(mid, 'virus.exe').status_code, 400)
+        self.assertEqual(self.post('quitar_adjunto', {}, args=[mid, aid]).status_code, 200)
+        a.refresh_from_db()
+        self.assertTrue(a.eliminado_en)
+        self.assertEqual(self.get('estado_modificacion', args=[mid]).json()['adjuntos'], [])
+        self.assertTrue(RegistroAccion.objects.filter(accion=Accion.ARCHIVO_PAPELERA).exists())
+        self.assertEqual(self.post('quitar_adjunto', {}, args=[mid, aid]).status_code, 404)
+
+    def test_editar_el_borrador_y_no_el_enviado(self):
+        mid = self.borrador()
+        r = self.post('estado_modificacion', {'titulo': 'Otro', 'descripcion': 'Nuevo'}, args=[mid])
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(Modificacion.objects.get().titulo, 'Otro')
+        self.assertEqual(self.post('estado_modificacion', {'titulo': '', 'descripcion': 'x'}, args=[mid]).status_code, 400)
+        Modificacion.objects.update(enviada_en=timezone.now())
+        self.assertEqual(self.post('estado_modificacion', {'titulo': 'Z', 'descripcion': 'x'}, args=[mid]).status_code, 409)
+        self.assertEqual(Modificacion.objects.get().titulo, 'Otro')
+
+    def test_enviar_guarda_el_texto_final_manda_los_correos_y_no_se_repite(self):
+        mid = self.borrador()
+        self.adjuntar(mid)
+        r = self.post('enviar_modificacion_erp', {'titulo': 'Final', 'descripcion': 'Texto final', 'creada_por_nombre': 'Pedro ERP'},
+                      args=[mid])
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual((r.json()['destinatarios'], r.json()['correo_enviado']), ([self.cliente.email], True))
+        m = Modificacion.objects.get()
+        self.assertEqual((m.titulo, m.descripcion, m.correos_enviados, m.estado), ('Final', 'Texto final', 1, EstadoModificacion.PENDIENTE))
+        self.assertIsNotNone(m.enviada_en)
+        cliente, ingenieria = mail.outbox
+        self.assertEqual((cliente.to, cliente.attachments[0][0], ingenieria.to), ([self.cliente.email], 'plano.pdf', ING))
+        mail.outbox.clear()
+        again = self.post('enviar_modificacion_erp', {'titulo': 'Final', 'descripcion': 'x', 'creada_por_nombre': 'P'}, args=[mid])
+        self.assertEqual(again.status_code, 409)
+        self.assertEqual(mail.outbox, [])
+        self.assertEqual(self.adjuntar(mid).status_code, 409)  # ya enviada: sin más adjuntos
+        self.assertEqual(self.post('enviar_modificacion_erp', {'titulo': '', 'descripcion': 'x', 'creada_por_nombre': 'P'},
+                                   args=[self.borrador(origen_erp='MOD-9')]).status_code, 400)
+
+    def test_nueva_copia_los_adjuntos_de_la_rechazada_en_el_space(self):  # PB10
+        viejo = self.borrador()
+        self.adjuntar(viejo)
+        r = self.post('crear_modificacion', self.datos(origen_erp='MOD-2', copiar_adjuntos_de=viejo))
+        self.assertEqual(r.status_code, 201, r.content)
+        nueva = Modificacion.objects.get(origen_erp='MOD-2')
+        copia = nueva.adjuntos.get()
+        self.assertEqual((copia.nombre_original, copia.estado), ('plano.pdf', EstadoArchivo.DISPONIBLE))
+        original = Archivo.objects.get(modificacion_id=viejo)
+        self.assertNotEqual(copia.clave_space, original.clave_space)
+        self.assertEqual(self.s3.copy_object.call_args.kwargs['Key'], copia.clave_space)
+        otro = crear_proyecto(self.empresa, self.cliente, nombre='Otro')
+        m_otro = Modificacion.objects.create(proyecto=otro, titulo='t', descripcion='d', creada_por=copia.subido_por)
+        self.assertEqual(self.post('crear_modificacion', self.datos(origen_erp='MOD-3', copiar_adjuntos_de=str(m_otro.pk))).status_code, 400)
+
+    def test_eliminar_borra_el_borrador_con_sus_adjuntos_pero_no_el_enviado(self):  # PB11
+        mid = self.borrador()
+        self.adjuntar(mid)
+        self.assertEqual(self.post('eliminar_modificacion', {}, args=[mid]).status_code, 200)
+        self.assertFalse(Modificacion.objects.exists() or Archivo.objects.exists())
+        self.assertTrue(RegistroAccion.objects.filter(accion=Accion.ARCHIVO_PAPELERA, objeto='plano.pdf').exists())
+        enviada = self.borrador(origen_erp='MOD-2')
+        Modificacion.objects.update(enviada_en=timezone.now())
+        self.assertEqual(self.post('eliminar_modificacion', {}, args=[enviada]).status_code, 409)
+        self.assertEqual(Modificacion.objects.count(), 1)
+
     def test_el_estado_se_lee_despues_de_que_el_cliente_responde(self):
-        mid = self.post('crear_modificacion', self.datos(), multipart=True).json()['id']
-        antes = self.get('estado_modificacion', args=[mid]).json()
-        self.assertEqual((antes['estado'], antes['respondida_por'], antes['correos_enviados']), ('pendiente', None, 1))
+        mid = self.borrador()
         Modificacion.objects.filter(pk=mid).update(
+            enviada_en=timezone.now(), correos_enviados=1,
             estado=EstadoModificacion.RECHAZADA, respondida_por=self.cliente, respondida_en=timezone.now(),
             motivo_rechazo='Falta el plano')
         r = self.get('estado_modificacion', args=[mid]).json()
@@ -298,13 +546,9 @@ class ModificacionesTests(ApiErpBase):
         self.p.save()
         self.assertTrue(self.get('estado_modificacion', args=[mid]).json()['proyecto_eliminado'])  # PC1h
 
-    def test_proyecto_en_la_papelera_no_recibe_modificaciones(self):
-        self.p.eliminado_en = timezone.now()
-        self.p.save()
-        self.assertEqual(self.post('crear_modificacion', self.datos(), multipart=True).status_code, 400)
-
     def test_el_personal_ve_quien_la_envio_desde_el_erp_y_el_cliente_no(self):  # PC21
-        mid = self.post('crear_modificacion', self.datos(), multipart=True).json()['id']
+        mid = self.borrador()
+        self.post('enviar_modificacion_erp', {'titulo': 'T', 'descripcion': 'D', 'creada_por_nombre': 'Pedro ERP'}, args=[mid])
         self.client.force_login(self.personal)
         for url in (reverse('documentos:detalle_modificacion', args=[mid]), reverse('documentos:detalle_proyecto', args=[self.p.pk]) + '?vista=modificaciones'):
             self.assertContains(self.client.get(url), 'Enviada desde el ERP por Pedro ERP')
